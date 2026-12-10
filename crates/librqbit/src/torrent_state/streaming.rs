@@ -34,6 +34,7 @@ struct StreamState {
     file_abs_offset: u64,
     position: u64,
     waker: Option<Waker>,
+    background: bool,
 }
 
 impl StreamState {
@@ -184,14 +185,22 @@ impl TorrentStreams {
     }
 
     pub(crate) fn blocked_pieces(&self, lengths: &Lengths) -> Vec<ValidPieceIndex> {
-        let mut pieces: Vec<ValidPieceIndex> = self
+        let mut blocked: Vec<(bool, StreamId, ValidPieceIndex)> = self
             .streams
             .iter()
             .filter(|s| s.value().waker.is_some())
-            .filter_map(|s| s.value().current_piece(lengths).map(|p| p.id))
+            .filter_map(|s| {
+                let piece = s.value().current_piece(lengths)?.id;
+                Some((s.value().background, *s.key(), piece))
+            })
             .collect();
-        pieces.sort_unstable_by_key(|p| p.get());
-        pieces.dedup();
+        blocked.sort_unstable_by_key(|(background, id, _)| (*background, *id));
+        let mut pieces: Vec<ValidPieceIndex> = Vec::with_capacity(blocked.len());
+        for (_, _, piece) in blocked {
+            if !pieces.contains(&piece) {
+                pieces.push(piece);
+            }
+        }
         pieces
     }
 
@@ -496,6 +505,21 @@ impl ManagedTorrent {
     }
 
     pub async fn stream(self: Arc<Self>, file_id: usize) -> anyhow::Result<FileStream> {
+        self.open_stream(file_id, false).await
+    }
+
+    pub async fn stream_in_background(
+        self: Arc<Self>,
+        file_id: usize,
+    ) -> anyhow::Result<FileStream> {
+        self.open_stream(file_id, true).await
+    }
+
+    async fn open_stream(
+        self: Arc<Self>,
+        file_id: usize,
+        background: bool,
+    ) -> anyhow::Result<FileStream> {
         // Streams need live or paused state, so wait out the initial check
         // of existing data instead of failing while it runs.
         self.wait_until_initialized().await?;
@@ -530,6 +554,7 @@ impl ManagedTorrent {
                 file_id,
                 position: 0,
                 waker: None,
+                background,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
             },
@@ -599,6 +624,27 @@ mod tests {
     }
 
     #[test]
+    fn blocked_pieces_come_in_stream_order_with_background_streams_last() {
+        let (l, _) = setup();
+        let p = PIECE as u64;
+        let streams = TorrentStreams::new(Some(4 * p));
+        let blocked = |position: u64, background: bool, waiting: bool| StreamState {
+            file_id: 0,
+            file_len: 10 * p,
+            file_abs_offset: 0,
+            position,
+            waker: waiting.then(|| std::task::Waker::noop().clone()),
+            background,
+        };
+        streams.streams.insert(0, blocked(9 * p, true, true));
+        streams.streams.insert(1, blocked(5 * p, true, true));
+        streams.streams.insert(2, blocked(7 * p, false, true));
+        streams.streams.insert(3, blocked(2 * p, false, false));
+        streams.streams.insert(4, blocked(7 * p, true, true));
+        assert_eq!(ids(streams.blocked_pieces(&l)), vec![7, 9, 5]);
+    }
+
+    #[test]
     fn the_lookahead_can_shrink_but_not_grow_past_the_default() {
         let streams = TorrentStreams::new(Some(1000));
         assert_eq!(streams.lookahead(), 750);
@@ -622,6 +668,7 @@ mod tests {
             file_abs_offset: 0,
             position: PIECE as u64 * 3 + 10,
             waker: None,
+            background: false,
         };
         assert_eq!(stream.queue(&l, 0).count(), 0);
         let one: Vec<u32> = stream.queue(&l, 1).map(|p| p.get()).collect();
@@ -642,6 +689,7 @@ mod tests {
                 file_abs_offset: 0,
                 position: 4 * p + 10,
                 waker: None,
+                background: false,
             },
         );
         streams.set_lookahead(Some(2 * p));
