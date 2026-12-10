@@ -26,7 +26,7 @@ pub const MAX_HELPERS: usize = 2;
 pub const HELP_AFTER_MAX: Duration = Duration::from_secs(1);
 
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
+use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use peer_binary_protocol::Piece;
 
 use crate::{
@@ -43,25 +43,30 @@ pub struct InflightPiece {
     /// count too; whoever completes the piece first finishes it.
     pub helpers: Vec<PeerHandle>,
     pub started: Instant,
+    claims: HashMap<u32, Vec<PeerHandle>>,
 }
 
 impl InflightPiece {
+    fn new(peer: PeerHandle) -> Self {
+        Self {
+            peer,
+            helpers: Vec::new(),
+            started: Instant::now(),
+            claims: HashMap::new(),
+        }
+    }
+
     /// The owner or a helper.
     pub fn is_downloaded_by(&self, peer: PeerHandle) -> bool {
         self.peer == peer || self.helpers.contains(&peer)
     }
-}
 
-pub fn chunk_request_order(
-    lengths: &Lengths,
-    piece: ValidPieceIndex,
-    helping: bool,
-) -> Vec<ChunkInfo> {
-    let mut chunks: Vec<ChunkInfo> = lengths.iter_chunk_infos(piece).collect();
-    if helping {
-        chunks.reverse();
+    fn forget_claims_of(&mut self, peer: PeerHandle) {
+        for peers in self.claims.values_mut() {
+            peers.retain(|p| *p != peer);
+        }
+        self.claims.retain(|_, peers| !peers.is_empty());
     }
-    chunks
 }
 
 /// Result of attempting to acquire a piece.
@@ -227,15 +232,88 @@ impl PieceTracker {
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
-        self.inflight.insert(
-            piece,
-            InflightPiece {
-                peer,
-                helpers: Vec::new(),
-                started: Instant::now(),
-            },
-        );
+        self.inflight.insert(piece, InflightPiece::new(peer));
         AcquireResult::Reserved(piece)
+    }
+
+    pub fn help_blocked_piece<P>(
+        &mut self,
+        blocked: &[ValidPieceIndex],
+        peer: PeerHandle,
+        peer_has_piece: P,
+    ) -> Option<AcquireResult>
+    where
+        P: Fn(ValidPieceIndex) -> bool,
+    {
+        for &piece in blocked {
+            if self.chunks.is_piece_have(piece) || !peer_has_piece(piece) {
+                continue;
+            }
+            if !self.inflight.contains_key(&piece) {
+                return Some(self.reserve_piece(piece, peer));
+            }
+            if self.unclaimed_chunk(piece).is_none() {
+                continue;
+            }
+            let info = self.inflight.get_mut(&piece)?;
+            if info.is_downloaded_by(peer) {
+                continue;
+            }
+            info.helpers.push(peer);
+            return Some(AcquireResult::Helping(piece));
+        }
+        None
+    }
+
+    fn unclaimed_chunk(&self, piece: ValidPieceIndex) -> Option<ChunkInfo> {
+        let info = self.inflight.get(&piece)?;
+        self.chunks.get_lengths().iter_chunk_infos(piece).find(|c| {
+            !self.chunks.is_chunk_downloaded(c) && !info.claims.contains_key(&c.chunk_index)
+        })
+    }
+
+    pub fn claim_chunk(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> Option<ChunkInfo> {
+        if !self.inflight.get(&piece)?.is_downloaded_by(peer) {
+            return None;
+        }
+        let chunk = self.unclaimed_chunk(piece).or_else(|| {
+            let info = self.inflight.get(&piece)?;
+            self.chunks.get_lengths().iter_chunk_infos(piece).find(|c| {
+                !self.chunks.is_chunk_downloaded(c)
+                    && !info
+                        .claims
+                        .get(&c.chunk_index)
+                        .is_some_and(|peers| peers.contains(&peer))
+            })
+        })?;
+        self.inflight
+            .get_mut(&piece)?
+            .claims
+            .entry(chunk.chunk_index)
+            .or_default()
+            .push(peer);
+        Some(chunk)
+    }
+
+    pub fn should_help_blocked<P>(
+        &self,
+        blocked: &[ValidPieceIndex],
+        peer: PeerHandle,
+        peer_has_piece: P,
+    ) -> bool
+    where
+        P: Fn(ValidPieceIndex) -> bool,
+    {
+        blocked.iter().any(|&piece| {
+            !self.chunks.is_piece_have(piece)
+                && peer_has_piece(piece)
+                && match self.inflight.get(&piece) {
+                    None => true,
+                    Some(info) => {
+                        !info.is_downloaded_by(peer) && self.unclaimed_chunk(piece).is_some()
+                    }
+                }
+        })
     }
 
     /// Try to steal a piece from a slower peer.
@@ -270,6 +348,7 @@ impl PieceTracker {
 
         // Update ownership (piece stays in inflight, just changes owner)
         let info = self.inflight.get_mut(&piece)?;
+        info.forget_claims_of(old_peer);
         info.peer = req.peer;
         info.started = Instant::now();
 
@@ -308,6 +387,7 @@ impl PieceTracker {
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
         for info in self.inflight.values_mut() {
+            info.forget_claims_of(peer);
             info.helpers.retain(|h| *h != peer);
             if info.peer == peer && !info.helpers.is_empty() {
                 info.peer = info.helpers.remove(0);
@@ -419,8 +499,10 @@ mod tests {
     /// Create a simple ChunkTracker for testing.
     /// Creates a torrent with the specified number of pieces, all selected.
     fn make_test_chunk_tracker(num_pieces: u32) -> ChunkTracker {
-        // Create a simple single-file torrent
-        let piece_length = 16384u32; // 16KB pieces
+        make_chunk_tracker(num_pieces, 16384)
+    }
+
+    fn make_chunk_tracker(num_pieces: u32, piece_length: u32) -> ChunkTracker {
         let total_length = piece_length as u64 * num_pieces as u64;
 
         let lengths = Lengths::new(total_length, piece_length).unwrap();
@@ -908,20 +990,108 @@ mod tests {
         }
     }
 
+    const CHUNKS: u32 = 4;
+
+    fn chunked_tracker() -> PieceTracker {
+        PieceTracker::new(make_chunk_tracker(5, 16384 * CHUNKS))
+    }
+
+    fn chunked(i: u32) -> ValidPieceIndex {
+        Lengths::new(16384 * u64::from(CHUNKS) * 5, 16384 * CHUNKS)
+            .unwrap()
+            .validate_piece_index(i)
+            .unwrap()
+    }
+
     #[test]
-    fn a_helper_requests_the_chunks_from_the_end() {
-        let l = Lengths::new(16384 * 20, 16384 * 4).unwrap();
-        let piece = l.validate_piece_index(2).unwrap();
-        let owner: Vec<u32> = chunk_request_order(&l, piece, false)
-            .iter()
-            .map(|c| c.chunk_index)
-            .collect();
-        let helper: Vec<u32> = chunk_request_order(&l, piece, true)
-            .iter()
-            .map(|c| c.chunk_index)
-            .collect();
-        assert_eq!(owner, vec![0, 1, 2, 3]);
-        assert_eq!(helper, vec![3, 2, 1, 0]);
+    fn peers_on_one_piece_ask_for_different_chunks_until_none_is_left() {
+        let mut tracker = chunked_tracker();
+        let piece = chunked(1);
+        assert!(matches!(
+            tracker.help_blocked_piece(&[piece], peer(1), |_| true),
+            Some(AcquireResult::Reserved(p)) if p == piece
+        ));
+        assert_eq!(tracker.claim_chunk(piece, peer(1)).unwrap().chunk_index, 0);
+        assert!(matches!(
+            tracker.help_blocked_piece(&[piece], peer(2), |_| true),
+            Some(AcquireResult::Helping(p)) if p == piece
+        ));
+        assert_eq!(tracker.claim_chunk(piece, peer(2)).unwrap().chunk_index, 1);
+        assert_eq!(tracker.claim_chunk(piece, peer(1)).unwrap().chunk_index, 2);
+        assert_eq!(tracker.claim_chunk(piece, peer(2)).unwrap().chunk_index, 3);
+
+        assert_eq!(tracker.claim_chunk(piece, peer(1)).unwrap().chunk_index, 1);
+        assert_eq!(tracker.claim_chunk(piece, peer(1)).unwrap().chunk_index, 3);
+        assert!(tracker.claim_chunk(piece, peer(1)).is_none());
+        assert_eq!(tracker.claim_chunk(piece, peer(2)).unwrap().chunk_index, 0);
+        assert!(
+            tracker.claim_chunk(piece, peer(3)).is_none(),
+            "not on the piece"
+        );
+    }
+
+    #[test]
+    fn a_blocked_piece_takes_helpers_past_the_urgent_limit_while_chunks_are_free() {
+        let mut tracker = chunked_tracker();
+        let piece = chunked(0);
+        tracker.help_blocked_piece(&[piece], peer(1), |_| true);
+        for helper in 2..=CHUNKS {
+            let helper = peer(helper.try_into().unwrap());
+            assert!(matches!(
+                tracker.help_blocked_piece(&[piece], helper, |_| true),
+                Some(AcquireResult::Helping(p)) if p == piece
+            ));
+            tracker.claim_chunk(piece, helper).unwrap();
+        }
+        tracker.claim_chunk(piece, peer(1)).unwrap();
+        assert!(tracker.get_inflight(piece).unwrap().helpers.len() > MAX_HELPERS);
+
+        assert!(!tracker.should_help_blocked(&[piece], peer(9), |_| true));
+        assert!(
+            tracker
+                .help_blocked_piece(&[piece], peer(9), |_| true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_peer_helps_only_with_blocked_pieces_it_has_and_does_not_download() {
+        let mut tracker = chunked_tracker();
+        let piece = chunked(2);
+        assert!(!tracker.should_help_blocked(&[piece], peer(1), |_| false));
+        assert!(tracker.should_help_blocked(&[piece], peer(1), |_| true));
+        tracker.help_blocked_piece(&[piece], peer(1), |_| true);
+        assert!(!tracker.should_help_blocked(&[piece], peer(1), |_| true));
+        assert!(tracker.should_help_blocked(&[piece], peer(2), |_| true));
+        assert!(!tracker.should_help_blocked(&[], peer(2), |_| true));
+    }
+
+    #[test]
+    fn a_dead_or_robbed_peer_gives_its_chunks_back() {
+        let mut tracker = chunked_tracker();
+        let piece = chunked(0);
+        tracker.help_blocked_piece(&[piece], peer(1), |_| true);
+        tracker.help_blocked_piece(&[piece], peer(2), |_| true);
+        assert_eq!(tracker.claim_chunk(piece, peer(1)).unwrap().chunk_index, 0);
+        assert_eq!(tracker.claim_chunk(piece, peer(2)).unwrap().chunk_index, 1);
+        tracker.release_pieces_owned_by(peer(2));
+        tracker.help_blocked_piece(&[piece], peer(3), |_| true);
+        assert_eq!(tracker.claim_chunk(piece, peer(3)).unwrap().chunk_index, 1);
+
+        let file_infos = make_test_file_infos(5);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(4),
+            peer_avg_time: Some(Duration::ZERO),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p == piece,
+            can_steal: |_| true,
+            only_priority: true,
+        });
+        assert!(matches!(result, AcquireResult::Stolen { from_peer, .. } if from_peer == peer(1)));
+        assert_eq!(tracker.claim_chunk(piece, peer(4)).unwrap().chunk_index, 0);
     }
 
     // Urgent stream pieces with helpers.

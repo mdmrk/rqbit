@@ -176,11 +176,23 @@ impl TorrentStreams {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register_waker(&self, stream_id: StreamId, waker: Waker) {
-        if let Some(mut s) = self.streams.get_mut(&stream_id) {
-            let vm = s.value_mut();
-            vm.waker = Some(waker);
+    fn register_waker(&self, stream_id: StreamId, waker: Waker) -> bool {
+        match self.streams.get_mut(&stream_id) {
+            Some(mut s) => s.value_mut().waker.replace(waker).is_none(),
+            None => false,
         }
+    }
+
+    pub(crate) fn blocked_pieces(&self, lengths: &Lengths) -> Vec<ValidPieceIndex> {
+        let mut pieces: Vec<ValidPieceIndex> = self
+            .streams
+            .iter()
+            .filter(|s| s.value().waker.is_some())
+            .filter_map(|s| s.value().current_piece(lengths).map(|p| p.id))
+            .collect();
+        pieces.sort_unstable_by_key(|p| p.get());
+        pieces.dedup();
+        pieces
     }
 
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
@@ -309,14 +321,17 @@ impl AsyncRead for FileStream {
 
         // if the piece is not there, register to wake when it is
         // check if we have the piece for real
-        let have = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
+        let (have, newly_blocked) = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
             let have = ct.get_have_pieces().as_slice()[current.id.get() as usize];
-            if !have {
-                self.streams
+            let newly_blocked = !have
+                && self
+                    .streams
                     .register_waker(self.stream_id, cx.waker().clone());
-            }
-            have
+            (have, newly_blocked)
         }));
+        if newly_blocked {
+            self.torrent.wake_piece_requesters();
+        }
         if !have {
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;

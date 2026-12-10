@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker, chunk_request_order},
+    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1556,20 +1556,26 @@ impl PeerHandler {
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-                let result = pieces.acquire_piece(AcquireRequest {
-                    peer: self.addr,
-                    peer_avg_time: self.counters.average_piece_download_time(),
-                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
-                    file_priorities,
-                    file_infos: &self.state.metadata.file_infos,
-                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
-                    can_steal: |p| {
-                        self.state.per_piece_locks[p.get_usize()]
-                            .try_write()
-                            .is_some()
-                    },
-                    only_priority: self.state.streams.window().is_some(),
-                });
+                let peer_has_piece =
+                    |p: ValidPieceIndex| bf.get(p.get() as usize).map(|v| *v) == Some(true);
+                let blocked = self.state.streams.blocked_pieces(&self.state.lengths);
+                let result = match pieces.help_blocked_piece(&blocked, self.addr, peer_has_piece) {
+                    Some(result) => result,
+                    None => pieces.acquire_piece(AcquireRequest {
+                        peer: self.addr,
+                        peer_avg_time: self.counters.average_piece_download_time(),
+                        priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                        file_priorities,
+                        file_infos: &self.state.metadata.file_infos,
+                        peer_has_piece,
+                        can_steal: |p| {
+                            self.state.per_piece_locks[p.get_usize()]
+                                .try_write()
+                                .is_some()
+                        },
+                        only_priority: self.state.streams.window().is_some(),
+                    }),
+                };
 
                 match result {
                     AcquireResult::Reserved(piece) => {
@@ -1801,7 +1807,7 @@ impl PeerHandler {
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
-            let (next, helping) = match self.acquire_next_piece()? {
+            let (next, _helping) = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
@@ -1820,9 +1826,32 @@ impl PeerHandler {
             };
 
             let mut moves = self.state.streams.moves();
-            for chunk in chunk_request_order(&self.state.lengths, next, helping) {
+            let mut piece = next;
+            let mut parked: Option<ValidPieceIndex> = None;
+            loop {
+                if parked.is_none()
+                    && let Some(blocked) = self.join_blocked_piece(piece)?
+                {
+                    debug!(
+                        "leaving piece {} for a while to help with piece {} a stream waits for",
+                        piece, blocked
+                    );
+                    parked = Some(piece);
+                    piece = blocked;
+                }
+
+                let Some(chunk) = self.claim_chunk(piece)? else {
+                    match parked.take() {
+                        Some(own) => {
+                            debug!("back to piece {} after helping with {}", own, piece);
+                            piece = own;
+                            continue;
+                        }
+                        None => break,
+                    }
+                };
                 let request = Request {
-                    index: next.get(),
+                    index: piece.get(),
                     begin: chunk.offset,
                     length: chunk.size,
                 };
@@ -1832,9 +1861,15 @@ impl PeerHandler {
                 let now = self.state.streams.moves();
                 if now != moves {
                     moves = now;
-                    if !self.is_downloading(next)? {
-                        debug!("piece {} was given up after a stream moved", next);
-                        break;
+                    if !self.is_downloading(piece)? {
+                        debug!("piece {} was given up after a stream moved", piece);
+                        match parked.take() {
+                            Some(own) => {
+                                piece = own;
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                 }
 
@@ -1896,6 +1931,44 @@ impl PeerHandler {
                 }
             }
         }
+    }
+
+    fn claim_chunk(&self, piece: ValidPieceIndex) -> crate::Result<Option<ChunkInfo>> {
+        Ok(self
+            .state
+            .lock_write("claim_chunk")
+            .get_pieces_mut()?
+            .claim_chunk(piece, self.addr))
+    }
+
+    fn join_blocked_piece(
+        &self,
+        current: ValidPieceIndex,
+    ) -> crate::Result<Option<ValidPieceIndex>> {
+        let blocked = self.state.streams.blocked_pieces(&self.state.lengths);
+        if blocked.is_empty() || blocked.contains(&current) {
+            return Ok(None);
+        }
+        self.state
+            .peers
+            .with_live_mut(self.addr, "join_blocked_piece", |live| {
+                let bf = &live.bitfield;
+                let peer_has_piece =
+                    |p: ValidPieceIndex| bf.get(p.get() as usize).map(|v| *v) == Some(true);
+                let mut g = self.state.lock_write("join_blocked_piece");
+                let pieces = g.get_pieces_mut()?;
+                if !pieces.should_help_blocked(&blocked, self.addr, peer_has_piece) {
+                    return Ok(None);
+                }
+                Ok(
+                    match pieces.help_blocked_piece(&blocked, self.addr, peer_has_piece) {
+                        Some(AcquireResult::Reserved(p) | AcquireResult::Helping(p)) => Some(p),
+                        _ => None,
+                    },
+                )
+            })
+            .transpose()
+            .map(Option::flatten)
     }
 
     fn is_downloading(&self, piece: ValidPieceIndex) -> crate::Result<bool> {
