@@ -185,6 +185,9 @@ impl TorrentStreams {
     }
 
     pub(crate) fn blocked_pieces(&self, lengths: &Lengths) -> Vec<ValidPieceIndex> {
+        if self.lookahead() == 0 {
+            return Vec::new();
+        }
         let mut blocked: Vec<(bool, StreamId, ValidPieceIndex)> = self
             .streams
             .iter()
@@ -642,6 +645,12 @@ mod tests {
         streams.streams.insert(3, blocked(2 * p, false, false));
         streams.streams.insert(4, blocked(7 * p, true, true));
         assert_eq!(ids(streams.blocked_pieces(&l)), vec![7, 9, 5]);
+
+        streams.set_lookahead(Some(0));
+        assert!(
+            streams.blocked_pieces(&l).is_empty(),
+            "a paused download waits"
+        );
     }
 
     #[test]
