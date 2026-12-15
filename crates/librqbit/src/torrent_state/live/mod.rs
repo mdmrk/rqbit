@@ -1927,7 +1927,7 @@ impl PeerHandler {
             // It shouldn't impact perf anyway, but dropping just in case.
             drop(ppl_guard);
 
-            let full_piece_download_time = match full_piece_download_time {
+            let (full_piece_download_time, shared) = match full_piece_download_time {
                 Some(t) => t,
                 None => return Ok(()),
             };
@@ -1977,6 +1977,21 @@ impl PeerHandler {
                     state.on_piece_completed(chunk_info.piece_index)?;
 
                     state.transmit_haves(chunk_info.piece_index);
+                }
+                false if shared => {
+                    // Any of the peers on it may have sent the bad chunk, not
+                    // necessarily this one. Retry it without helpers, where the
+                    // disconnect below hits the right peer.
+                    warn!(
+                        id = state.shared.id,
+                        info_hash = ?state.shared.info_hash,
+                        "checksum for shared piece={} did not validate, retrying it without helpers", index
+                    );
+                    state
+                        .lock_write("mark_shared_piece_broken")
+                        .get_pieces_mut()?
+                        .mark_shared_piece_hash_failed(chunk_info.piece_index);
+                    state.new_pieces_notify.notify_waiters();
                 }
                 false => {
                     warn!(
