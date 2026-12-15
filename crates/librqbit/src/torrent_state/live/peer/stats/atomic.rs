@@ -37,6 +37,13 @@ impl PeerCountersAtomic {
             .fetch_add(piece_len, Ordering::Relaxed);
     }
 
+    /// A piece this peer completed with helpers: its bytes count, but not its
+    /// time, which the helpers shortened.
+    pub(crate) fn on_shared_piece_completed(&self, piece_len: u64) {
+        self.downloaded_and_checked_bytes
+            .fetch_add(piece_len, Ordering::Relaxed);
+    }
+
     pub(crate) fn average_piece_download_time(&self) -> Option<Duration> {
         let downloaded_pieces = self.downloaded_and_checked_pieces.load(Ordering::Acquire);
         let total_download_time = self.total_piece_download_ms.load(Ordering::Acquire);
