@@ -1968,8 +1968,14 @@ impl PeerHandler {
                         Ordering::Relaxed,
                     );
 
-                    // Per-peer piece counters.
-                    counters.on_piece_completed(piece_len, full_piece_download_time);
+                    // Per-peer piece counters. Helpers sped up a shared piece, so
+                    // its time would skew the average that stealing and helping
+                    // go by.
+                    if shared {
+                        counters.on_shared_piece_completed(piece_len);
+                    } else {
+                        counters.on_piece_completed(piece_len, full_piece_download_time);
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
