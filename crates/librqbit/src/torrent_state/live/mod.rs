@@ -91,7 +91,7 @@ use crate::{
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
-    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+    piece_tracker::{AcquireRequest, AcquireResult, MAX_HELPERS, PieceTracker, URGENT_PIECES},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -1701,7 +1701,42 @@ impl PeerHandler {
                 }
             };
 
-            for chunk in self.state.lengths.iter_chunk_infos(next) {
+            // On an urgent piece, the owner and its helpers each start at
+            // another offset and skip chunks someone already sent, so they
+            // split the piece instead of all downloading it whole. Other
+            // pieces are requested as before, without the per-chunk checks.
+            let mut chunks: Vec<_> = self.state.lengths.iter_chunk_infos(next).collect();
+            let urgent = self
+                .state
+                .streams
+                .iter_next_pieces(&self.state.lengths)
+                .take(URGENT_PIECES)
+                .any(|p| p == next);
+            if urgent {
+                let slot = self
+                    .state
+                    .lock_read("helper_slot")
+                    .get_pieces()?
+                    .get_inflight(next)
+                    .and_then(|i| i.helpers.iter().position(|h| *h == self.addr))
+                    .map_or(0, |i| i + 1);
+                let n = chunks.len();
+                chunks.rotate_left(n * slot / (MAX_HELPERS + 1));
+            }
+
+            for chunk in chunks {
+                if urgent {
+                    let g = self.state.lock_read("urgent_chunk_needed");
+                    let pieces = g.get_pieces()?;
+                    match pieces.get_inflight(next) {
+                        Some(i) if i.is_downloaded_by(self.addr) => {}
+                        // Done, or taken over: the rest is not ours to fetch.
+                        _ => break,
+                    }
+                    if pieces.chunks().is_chunk_downloaded(&chunk) {
+                        continue;
+                    }
+                }
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
