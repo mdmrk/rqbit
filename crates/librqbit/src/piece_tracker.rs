@@ -252,7 +252,9 @@ impl PieceTracker {
         let (piece, old_peer, _) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
+            // Not one this peer already downloads, as owner or helper: it
+            // would request every chunk again.
+            .filter(|(_, info)| !info.is_downloaded_by(req.peer))
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
@@ -1020,5 +1022,35 @@ mod tests {
         let mut tracker = PieceTracker::new(make_test_chunk_tracker(20));
         acquire(&mut tracker, peer(1), &[0], &file_infos);
         assert_eq!(tracker.take_inflight(index(0)).map(|(_, s)| s), Some(false));
+    }
+
+    #[test]
+    fn a_helper_does_not_steal_the_piece_it_helps_with() {
+        let file_infos = make_test_file_infos(1);
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let acquire_fast = |tracker: &mut PieceTracker, who| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: who,
+                peer_avg_time: Some(Duration::from_nanos(1)),
+                priority_pieces: std::iter::once(index(0)),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            })
+        };
+        acquire(&mut tracker, peer(1), &[0], &file_infos);
+        acquire(&mut tracker, peer(2), &[0], &file_infos);
+        std::thread::sleep(Duration::from_millis(5));
+        // Peer 2 is fast enough to steal, but it is already on the only piece.
+        let r = acquire_fast(&mut tracker, peer(2));
+        assert!(matches!(r, AcquireResult::NoneAvailable), "got {r:?}");
+        // Another peer still may.
+        let r = acquire_fast(&mut tracker, peer(3));
+        assert!(
+            matches!(r, AcquireResult::Stolen { .. } | AcquireResult::Helping(_)),
+            "got {r:?}"
+        );
     }
 }
